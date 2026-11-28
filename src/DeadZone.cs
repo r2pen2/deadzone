@@ -214,6 +214,106 @@ namespace DeadZone
         }
     }
 
+    // While adjusting: a click-through ruler over the monitor. A line every 50 px measured from the hidden
+    // edge, labelled with that distance (= the hidden size if you stopped there), and the current edge in red.
+    class RulerForm : Form
+    {
+        static readonly Color Key = Color.FromArgb(255, 0, 255);
+        Side side; int size;
+        public RulerForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Key; TransparencyKey = Key;
+            TopMost = true;
+            DoubleBuffered = true;
+            Text = "Dead Zone ruler";
+        }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                // LAYERED | TRANSPARENT (clicks go through) | TOOLWINDOW | NOACTIVATE | TOPMOST
+                cp.ExStyle |= 0x80000 | 0x20 | 0x80 | 0x08000000 | 0x8;
+                return cp;
+            }
+        }
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        public void Place(Rectangle mon, Side s, int hidden)
+        {
+            bool changed = s != side || hidden != size;
+            side = s; size = hidden;
+            if (!Visible) Show();
+            N.SetWindowPos(Handle, N.HWND_TOPMOST, mon.X, mon.Y, mon.Width, mon.Height, N.SWP_NOACTIVATE | N.SWP_SHOWWINDOW);
+            if (changed) Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.None;   // hard edges: anti-aliasing would fringe pink against the key colour
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+            int w = ClientSize.Width, h = ClientSize.Height;
+            bool horiz = side == Side.Left || side == Side.Right;
+            int dim = horiz ? w : h;
+            int reach = Math.Min(dim, size + 400);
+            using (var minor = new Pen(Color.Yellow, 1) { DashStyle = DashStyle.Dash })
+            using (var major = new Pen(Color.Yellow, 2))
+            using (var edge = new Pen(Color.Red, 3))
+            using (var font = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Point))
+            {
+                for (int d = 50; d <= reach; d += 50)
+                {
+                    DrawLine(g, d % 100 == 0 ? major : minor, d, w, h);
+                    Label(g, font, d.ToString(), d, w, h, Brushes.Black, Brushes.Yellow);
+                }
+                if (size > 0)
+                {
+                    DrawLine(g, edge, size, w, h);
+                    Label(g, font, size + " px", size, w, h, Brushes.Red, Brushes.White, true);
+                }
+            }
+        }
+
+        // d = distance from the hidden edge
+        int Pos(int d, int w, int h)
+        {
+            switch (side)
+            {
+                case Side.Right: return w - d;
+                case Side.Left: return d;
+                case Side.Bottom: return h - d;
+                default: return d;
+            }
+        }
+
+        void DrawLine(Graphics g, Pen p, int d, int w, int h)
+        {
+            int v = Pos(d, w, h);
+            if (side == Side.Left || side == Side.Right) g.DrawLine(p, v, 0, v, h);
+            else g.DrawLine(p, 0, v, w, v);
+        }
+
+        void Label(Graphics g, Font f, string text, int d, int w, int h, Brush bg, Brush fg, bool current = false)
+        {
+            var sz = g.MeasureString(text, f);
+            int v = Pos(d, w, h);
+            bool horiz = side == Side.Left || side == Side.Right;
+            // labels at 1/4, 1/2 and 3/4 down the line; the current edge's label sits a little apart
+            foreach (float frac in new[] { 0.25f, 0.5f, 0.75f })
+            {
+                float x, y;
+                if (horiz) { x = v - sz.Width / 2; y = h * frac - sz.Height / 2 + (current ? sz.Height + 4 : 0); }
+                else { x = w * frac - sz.Width / 2 + (current ? sz.Width + 8 : 0); y = v - sz.Height / 2; }
+                g.FillRectangle(bg, x - 2, y - 1, sz.Width + 4, sz.Height + 2);
+                g.DrawString(text, f, fg, x, y);
+            }
+        }
+    }
+
     // What the mouse-hook thread needs; replaced as a whole so it can be read without locks.
     class Geo
     {
@@ -234,6 +334,8 @@ namespace DeadZone
         bool haveScreen;
         IntPtr hmon = IntPtr.Zero;
         readonly OverlayForm overlay = new OverlayForm();
+        readonly RulerForm ruler = new RulerForm();
+        Rectangle rulerMon; Side rulerSide; int rulerSize;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         int ticks;
@@ -330,9 +432,16 @@ namespace DeadZone
                 overlay.Place(d);
             }
             else { previewRect = Rectangle.Empty; overlay.Hide(); }
+            if (!m.IsEmpty && c.Enabled) PlaceRuler(m, c.Side, c.Size); else ruler.Hide();
         }
 
-        public void EndPreview() { Preview = false; overlay.SetPreview(false); Apply(); }
+        void PlaceRuler(Rectangle m, Side s, int size)
+        {
+            rulerMon = m; rulerSide = s; rulerSize = size;
+            ruler.Place(m, s, size);   // after the strip, so the ruler is drawn over it
+        }
+
+        public void EndPreview() { Preview = false; overlay.SetPreview(false); ruler.Hide(); Apply(); }
 
         public void Apply()
         {
@@ -362,6 +471,7 @@ namespace DeadZone
             if (Preview) previewRect = active ? dead : Rectangle.Empty;
             if (active && (S.Overlay || Preview)) { overlay.SetPreview(Preview); overlay.Place(dead); }
             else overlay.Hide();
+            if (Preview && haveScreen && S.Enabled) PlaceRuler(mon, S.Side, S.Size);
 
             SetWinHooks(active && S.KeepWindowsOut);
             UpdateWorkArea();
@@ -376,7 +486,11 @@ namespace DeadZone
             ticks++;
             if (ticks % 5 == 0)   // stay above other topmost windows
             {
-                if (Preview) { if (overlay.Visible && !previewRect.IsEmpty) overlay.Place(previewRect); }
+                if (Preview)
+                {
+                    if (overlay.Visible && !previewRect.IsEmpty) overlay.Place(previewRect);
+                    if (ruler.Visible) ruler.Place(rulerMon, rulerSide, rulerSize);
+                }
                 else if (Active && overlay.Visible) overlay.Place(dead);
             }
             UpdateWorkArea();     // Explorer sometimes recalculates these
@@ -694,6 +808,7 @@ namespace DeadZone
             hookThread.Join(1000);
             RestoreTaskbar();
             RestoreWorkArea();
+            ruler.Close();
             overlay.Close();
         }
     }
