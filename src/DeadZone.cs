@@ -32,6 +32,11 @@ namespace DeadZone
         public bool KeepWindowsOut = true;
         public bool LimitWorkArea = true;
         public bool ShrinkTaskbar = true;
+        // Cursor crossing to the monitor beyond the hidden edge is mapped proportionally instead of 1:1 by pixel.
+        // MapStart/MapEnd: pixel on that monitor (from its top, or its left for Top/Bottom) where this
+        // monitor's top and bottom edges physically line up. -1 = that monitor's own edge.
+        public bool MapCursor = false;
+        public int MapStart = -1, MapEnd = -1;
 
         public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DeadZone"); } }
         public static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
@@ -65,6 +70,9 @@ namespace DeadZone
                         case "KeepWindowsOut": s.KeepWindowsOut = bool.Parse(v); break;
                         case "LimitWorkArea": s.LimitWorkArea = bool.Parse(v); break;
                         case "ShrinkTaskbar": s.ShrinkTaskbar = bool.Parse(v); break;
+                        case "MapCursor": s.MapCursor = bool.Parse(v); break;
+                        case "MapStart": s.MapStart = int.Parse(v); break;
+                        case "MapEnd": s.MapEnd = int.Parse(v); break;
                     }
                 }
                 catch { }
@@ -87,6 +95,9 @@ namespace DeadZone
                 "KeepWindowsOut=" + KeepWindowsOut,
                 "LimitWorkArea=" + LimitWorkArea,
                 "ShrinkTaskbar=" + ShrinkTaskbar,
+                "MapCursor=" + MapCursor,
+                "MapStart=" + MapStart,
+                "MapEnd=" + MapEnd,
             });
         }
     }
@@ -204,7 +215,14 @@ namespace DeadZone
     }
 
     // What the mouse-hook thread needs; replaced as a whole so it can be read without locks.
-    class Geo { public Rectangle Mon, Dead, Usable; public Side Side; public bool On; }
+    class Geo
+    {
+        public Rectangle Mon, Dead, Usable, Nb;   // Nb: the monitor beyond the hidden edge (empty if none)
+        public Side Side;
+        public bool Skip, Map;                    // hop over the strip / map crossings proportionally
+        public int B0, B1;                        // span on Nb (absolute) that lines up with Mon's edge
+        public bool On { get { return Skip || Map; } }
+    }
 
     class Engine : IDisposable
     {
@@ -330,7 +348,16 @@ namespace DeadZone
             haveScreen = sc != null;
 
             bool active = Active;
-            geo = new Geo { Mon = mon, Dead = dead, Usable = usable, Side = S.Side, On = active && S.SkipCursor };
+            var nb = haveScreen ? FindNeighbor(mon, S.Side) : Rectangle.Empty;
+            var g = new Geo { Mon = mon, Dead = dead, Usable = usable, Nb = nb, Side = S.Side, Skip = active && S.SkipCursor };
+            if (S.Enabled && S.MapCursor && !nb.IsEmpty)
+            {
+                bool horiz = S.Side == Side.Left || S.Side == Side.Right;
+                int start = horiz ? nb.Top : nb.Left, len = horiz ? nb.Height : nb.Width;
+                int a = S.MapStart < 0 ? 0 : Math.Min(S.MapStart, len), b = S.MapEnd < 0 ? len : Math.Min(S.MapEnd, len);
+                if (b - a >= 10) { g.Map = true; g.B0 = start + a; g.B1 = start + b; }
+            }
+            geo = g;
 
             if (Preview) previewRect = active ? dead : Rectangle.Empty;
             if (active && (S.Overlay || Preview)) { overlay.SetPreview(Preview); overlay.Place(dead); }
@@ -367,6 +394,100 @@ namespace DeadZone
             if (mouseHook != IntPtr.Zero) N.UnhookWindowsHookEx(mouseHook);
         }
 
+        // The monitor that shares the hidden edge (the most overlap wins).
+        public static Rectangle FindNeighbor(Rectangle m, Side side)
+        {
+            Rectangle best = Rectangle.Empty; int bestOverlap = 0;
+            foreach (var sc in Screen.AllScreens)
+            {
+                var b = sc.Bounds;
+                bool touches; int overlap;
+                switch (side)
+                {
+                    case Side.Right: touches = b.Left == m.Right; overlap = Math.Min(b.Bottom, m.Bottom) - Math.Max(b.Top, m.Top); break;
+                    case Side.Left: touches = b.Right == m.Left; overlap = Math.Min(b.Bottom, m.Bottom) - Math.Max(b.Top, m.Top); break;
+                    case Side.Bottom: touches = b.Top == m.Bottom; overlap = Math.Min(b.Right, m.Right) - Math.Max(b.Left, m.Left); break;
+                    default: touches = b.Bottom == m.Top; overlap = Math.Min(b.Right, m.Right) - Math.Max(b.Left, m.Left); break;
+                }
+                if (touches && overlap > bestOverlap) { best = b; bestOverlap = overlap; }
+            }
+            return best;
+        }
+
+        static bool Horiz(Side s) { return s == Side.Left || s == Side.Right; }
+        static int Along(Point p, Side s) { return Horiz(s) ? p.Y : p.X; }
+        static int AStart(Rectangle r, Side s) { return Horiz(s) ? r.Top : r.Left; }
+        static int AEnd(Rectangle r, Side s) { return Horiz(s) ? r.Bottom : r.Right; }
+
+        // p has gone past the usable area's hidden edge (into the strip, or onto the neighbor when there is no strip)
+        static bool PastUsable(Point p, Geo g)
+        {
+            switch (g.Side)
+            {
+                case Side.Right: return p.X >= g.Usable.Right;
+                case Side.Left: return p.X < g.Usable.Left;
+                case Side.Bottom: return p.Y >= g.Usable.Bottom;
+                default: return p.Y < g.Usable.Top;
+            }
+        }
+        // p has gone past the neighbor's edge, toward this monitor
+        static bool PastNeighbor(Point p, Geo g)
+        {
+            switch (g.Side)
+            {
+                case Side.Right: return p.X < g.Nb.Left;
+                case Side.Left: return p.X >= g.Nb.Right;
+                case Side.Bottom: return p.Y < g.Nb.Top;
+                default: return p.Y >= g.Nb.Bottom;
+            }
+        }
+        static Point OnNeighborEdge(int a, Geo g)
+        {
+            switch (g.Side)
+            {
+                case Side.Right: return new Point(g.Nb.Left, a);
+                case Side.Left: return new Point(g.Nb.Right - 1, a);
+                case Side.Bottom: return new Point(a, g.Nb.Top);
+                default: return new Point(a, g.Nb.Bottom - 1);
+            }
+        }
+        static Point OnUsableEdge(int a, Geo g)
+        {
+            switch (g.Side)
+            {
+                case Side.Right: return new Point(g.Usable.Right - 1, a);
+                case Side.Left: return new Point(g.Usable.Left, a);
+                case Side.Bottom: return new Point(a, g.Usable.Bottom - 1);
+                default: return new Point(a, g.Usable.Top);
+            }
+        }
+
+        // Proportional crossing. Returns true when it handled the move (t = where the cursor goes,
+        // or block = keep it where it is).
+        bool MapCrossing(Point p, Geo g, out Point t, out bool block)
+        {
+            t = Point.Empty; block = false;
+            int a0 = AStart(g.Mon, g.Side), a1 = AEnd(g.Mon, g.Side);
+            int along = Along(p, g.Side);
+            if (g.Usable.Contains(lastGood) && PastUsable(p, g) && along >= a0 && along < a1)
+            {
+                // outward: this monitor -> neighbor
+                long b = g.B0 + (long)(along - a0) * (g.B1 - g.B0) / (a1 - a0);
+                int nbStart = AStart(g.Nb, g.Side), nbEnd = AEnd(g.Nb, g.Side);
+                t = OnNeighborEdge(Clamp((int)b, nbStart, nbEnd - 1), g);
+                return true;
+            }
+            if (g.Nb.Contains(lastGood) && PastNeighbor(p, g) && along >= AStart(g.Nb, g.Side) && along < AEnd(g.Nb, g.Side))
+            {
+                // inward: neighbor -> this monitor
+                long a = a0 + (long)(along - g.B0) * (a1 - a0) / (g.B1 - g.B0);
+                if (a >= a0 && a < a1) { t = OnUsableEdge((int)a, g); return true; }
+                // that part of the neighbor isn't next to this monitor: don't let it into the strip
+                if (g.Mon.Contains(p)) { block = true; return true; }
+            }
+            return false;
+        }
+
         IntPtr MouseCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             var g = geo;
@@ -374,7 +495,13 @@ namespace DeadZone
             {
                 var ms = (N.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(N.MSLLHOOKSTRUCT));
                 var p = new Point(ms.pt.X, ms.pt.Y);
-                if (g.Dead.Contains(p))
+                Point mt; bool block;
+                if (g.Map && MapCrossing(p, g, out mt, out block))
+                {
+                    if (!block) { lastGood = mt; N.SetCursorPos(mt.X, mt.Y); }
+                    return new IntPtr(1);
+                }
+                if (g.Skip && g.Dead.Contains(p))
                 {
                     var t = Redirect(p, g);
                     lastGood = t;
@@ -600,7 +727,10 @@ namespace DeadZone
         readonly TrackBar tb = new TrackBar();
         readonly Label info = new Label();
         readonly CheckBox chkEnabled = new CheckBox(), chkOverlay = new CheckBox(), chkCursor = new CheckBox(),
-            chkWindows = new CheckBox(), chkWork = new CheckBox(), chkTaskbar = new CheckBox(), chkStartup = new CheckBox();
+            chkWindows = new CheckBox(), chkWork = new CheckBox(), chkTaskbar = new CheckBox(), chkStartup = new CheckBox(),
+            chkMap = new CheckBox();
+        readonly NumericUpDown nudMapStart = new NumericUpDown(), nudMapEnd = new NumericUpDown();
+        readonly Label lblMapStart = new Label(), lblMapEnd = new Label(), lblMapInfo = new Label();
 
         class MonItem
         {
@@ -655,8 +785,22 @@ namespace DeadZone
             AddRow(t, "Visible size (px)", nud);
             AddWide(t, tb);
             AddWide(t, info);
-            foreach (var c in new CheckBox[] { chkEnabled, chkOverlay, chkCursor, chkWindows, chkWork, chkTaskbar, chkStartup })
+            foreach (var c in new CheckBox[] { chkEnabled, chkOverlay, chkCursor, chkWindows, chkWork, chkTaskbar })
             { c.AutoSize = true; AddWide(t, c); }
+
+            chkMap.Text = "Match the cursor across the edge (monitors with different resolutions)";
+            chkMap.AutoSize = true; chkMap.Margin = new Padding(3, 10, 3, 3);
+            AddWide(t, chkMap);
+            foreach (var n in new[] { nudMapStart, nudMapEnd }) { n.Width = em * 6; n.Minimum = 0; n.Maximum = 10000; }
+            foreach (var l in new[] { lblMapStart, lblMapEnd }) { l.AutoSize = true; l.Anchor = AnchorStyles.Left; l.Margin = new Padding(20, 7, 12, 3); }
+            t.Controls.Add(lblMapStart); t.Controls.Add(nudMapStart);
+            t.Controls.Add(lblMapEnd); t.Controls.Add(nudMapEnd);
+            lblMapInfo.AutoSize = true; lblMapInfo.MaximumSize = new Size(em * 32, 0); lblMapInfo.ForeColor = SystemColors.GrayText;
+            lblMapInfo.Margin = new Padding(20, 3, 3, 3);
+            AddWide(t, lblMapInfo);
+
+            chkStartup.AutoSize = true; chkStartup.Margin = new Padding(3, 10, 3, 3);
+            AddWide(t, chkStartup);
 
             var hint = new Label
             {
@@ -684,8 +828,10 @@ namespace DeadZone
             cbSide.SelectedIndexChanged += delegate { if (!loading) { UpdateRange(); Push(); } };
             nud.ValueChanged += delegate { if (tb.Value != (int)nud.Value) tb.Value = (int)nud.Value; Push(); };
             tb.Scroll += delegate { nud.Value = tb.Value; };
-            foreach (var c in new[] { chkEnabled, chkOverlay, chkCursor, chkWindows, chkWork, chkTaskbar })
+            foreach (var c in new[] { chkEnabled, chkOverlay, chkCursor, chkWindows, chkWork, chkTaskbar, chkMap })
                 c.CheckedChanged += delegate { Push(); };
+            nudMapStart.ValueChanged += delegate { Push(); };
+            nudMapEnd.ValueChanged += delegate { Push(); };
 
             Shown += delegate { eng.ShowPreview(work); };
             FormClosed += delegate
@@ -741,6 +887,9 @@ namespace DeadZone
             chkWindows.Checked = s.KeepWindowsOut;
             chkWork.Checked = s.LimitWorkArea;
             chkTaskbar.Checked = s.ShrinkTaskbar;
+            chkMap.Checked = s.MapCursor;
+            if (s.MapStart >= 0) nudMapStart.Value = Math.Min(nudMapStart.Maximum, s.MapStart);
+            if (s.MapEnd >= 0) nudMapEnd.Value = Math.Min(nudMapEnd.Maximum, s.MapEnd);
             chkStartup.Checked = Startup.Get();
             loading = false;
             UpdateInfo();
@@ -753,7 +902,32 @@ namespace DeadZone
             decimal v = Math.Min(nud.Value, dim);
             nud.Maximum = dim; tb.Minimum = 100; tb.Maximum = dim;
             nud.Value = Math.Max(100, v); tb.Value = (int)nud.Value;
+            UpdateMapUi();
             loading = was;
+        }
+
+        // The edge-matching rows depend on which monitor touches the hidden edge.
+        void UpdateMapUi()
+        {
+            var sc = SelScreen;
+            var side = (Side)Math.Max(0, cbSide.SelectedIndex);
+            var nb = sc == null ? Rectangle.Empty : Engine.FindNeighbor(sc.Bounds, side);
+            bool has = !nb.IsEmpty;
+            chkMap.Enabled = nudMapStart.Enabled = nudMapEnd.Enabled = has;
+            lblMapStart.Text = "Other monitor's pixel at this one's " + (Horiz ? "top" : "left");
+            lblMapEnd.Text = "Other monitor's pixel at this one's " + (Horiz ? "bottom" : "right");
+            if (!has)
+            {
+                lblMapInfo.Text = "No monitor touches this edge in Windows' display layout.";
+                return;
+            }
+            int len = Horiz ? nb.Height : nb.Width;
+            bool fresh = nudMapEnd.Maximum != len;
+            nudMapStart.Maximum = len; nudMapEnd.Maximum = len;
+            if (fresh && work.MapEnd < 0) nudMapEnd.Value = len;
+            lblMapInfo.Text = "Other monitor: " + nb.Width + " x " + nb.Height + ". 0 and " + len +
+                " mean the two screens' " + (Horiz ? "top and bottom" : "left and right") + " edges line up. " +
+                "If the cursor lands too low on the other monitor, lower the bottom value; too high, raise it.";
         }
 
         void Push()
@@ -770,6 +944,9 @@ namespace DeadZone
             s.KeepWindowsOut = chkWindows.Checked;
             s.LimitWorkArea = chkWork.Checked;
             s.ShrinkTaskbar = chkTaskbar.Checked;
+            s.MapCursor = chkMap.Checked;
+            s.MapStart = (int)nudMapStart.Value;
+            s.MapEnd = (int)nudMapEnd.Value;
             eng.ShowPreview(work);
             bApply.Enabled = true;
             UpdateInfo();

@@ -8,6 +8,8 @@ monitor so that strip behaves as if it isn't there:
 - maximize and snap stop at the visible edge
 - windows dragged or opened into the strip are pushed back out
 - the taskbar on that monitor is narrowed to the visible part
+- optionally, the cursor crosses to the neighboring monitor proportionally instead of pixel-for-pixel, so a
+  1080p screen next to a 1440p one lines up along the whole edge, not only at one end
 
 Graphics drivers can shrink a monitor's desktop, but they center the image. Dead Zone lets you hide any one edge,
 so the image can sit flush left, right, top or bottom.
