@@ -149,6 +149,7 @@ namespace DeadZone
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr h);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
         [DllImport("kernel32.dll")] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT r, int size);
 
@@ -1089,8 +1090,10 @@ namespace DeadZone
         readonly CheckBox chkOn = new CheckBox();
         readonly System.Windows.Forms.Timer applyTimer = new System.Windows.Forms.Timer { Interval = 400 };
         readonly System.Windows.Forms.Timer repeat = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer outsideWatch = new System.Windows.Forms.Timer { Interval = 50 };
+        DateTime shownAt = DateTime.Now;
         int repeatDir;
-        bool updating, wasActive;
+        bool updating;
 
         public MiniForm(Engine e, Action openSettings)
         {
@@ -1144,16 +1147,24 @@ namespace DeadZone
             repeat.Tick += delegate { if (IsDisposed) { repeat.Stop(); return; } repeat.Interval = 40; Step(repeatDir); };
 
             Load += delegate { eng.ShowPreview(eng.S); };
-            // Close when focus moves elsewhere, but only once it has really had focus (a tray click can bounce
-            // focus away the instant it opens), and not from inside the focus change itself.
-            Activated += delegate { wasActive = true; };
+            // Closing: after a tray click the taskbar takes focus straight back, so "close when focus leaves"
+            // would close it at once. Instead close on a mouse click outside the panel, or when focus leaves
+            // well after it opened (Alt+Tab etc.).
+            outsideWatch.Tick += delegate
+            {
+                if (IsDisposed) { outsideWatch.Stop(); return; }
+                bool down = (N.GetAsyncKeyState(0x01) & 0x8000) != 0 || (N.GetAsyncKeyState(0x02) & 0x8000) != 0;
+                if (down && (DateTime.Now - shownAt).TotalMilliseconds > 300 && !Bounds.Contains(Cursor.Position))
+                { outsideWatch.Stop(); Close(); }
+            };
             Deactivate += delegate
             {
-                if (!wasActive) return;
+                if ((DateTime.Now - shownAt).TotalMilliseconds < 1000) return;
                 BeginInvoke(new Action(delegate { if (!IsDisposed) Close(); }));
             };
             FormClosed += delegate
             {
+                outsideWatch.Stop();
                 repeat.Stop();
                 Flush();
                 eng.EndPreview();
@@ -1217,8 +1228,10 @@ namespace DeadZone
                 y = Math.Max(wa.Top + 4, Math.Min(y, wa.Bottom - Height - 4));
                 Location = new Point(x, y);
             };
+            shownAt = DateTime.Now;
             Show();
             if (IsDisposed) return;
+            outsideWatch.Start();
             N.SetForegroundWindow(Handle);
             if (IsDisposed) return;
             Activate();
@@ -1290,7 +1303,7 @@ namespace DeadZone
         {
             if (mini != null && !mini.IsDisposed) { mini.Close(); return; }
             // the click on the icon already closed it (the panel loses focus first): don't reopen
-            if ((DateTime.Now - miniClosedAt).TotalMilliseconds < 300) return;
+            if ((DateTime.Now - miniClosedAt).TotalMilliseconds < 700) return;
             if (form != null && !form.IsDisposed) { form.Activate(); return; }
             mini = new MiniForm(eng, ShowSettings);
             mini.FormClosed += delegate { mini = null; miniClosedAt = DateTime.Now; };
