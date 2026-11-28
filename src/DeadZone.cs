@@ -1090,7 +1090,7 @@ namespace DeadZone
         readonly System.Windows.Forms.Timer applyTimer = new System.Windows.Forms.Timer { Interval = 400 };
         readonly System.Windows.Forms.Timer repeat = new System.Windows.Forms.Timer();
         int repeatDir;
-        bool updating;
+        bool updating, wasActive;
 
         public MiniForm(Engine e, Action openSettings)
         {
@@ -1141,10 +1141,17 @@ namespace DeadZone
             more.LinkClicked += delegate { Close(); openSettings(); };
 
             applyTimer.Tick += delegate { Flush(); };
-            repeat.Tick += delegate { repeat.Interval = 40; Step(repeatDir); };
+            repeat.Tick += delegate { if (IsDisposed) { repeat.Stop(); return; } repeat.Interval = 40; Step(repeatDir); };
 
             Load += delegate { eng.ShowPreview(eng.S); };
-            Deactivate += delegate { Close(); };
+            // Close when focus moves elsewhere, but only once it has really had focus (a tray click can bounce
+            // focus away the instant it opens), and not from inside the focus change itself.
+            Activated += delegate { wasActive = true; };
+            Deactivate += delegate
+            {
+                if (!wasActive) return;
+                BeginInvoke(new Action(delegate { if (!IsDisposed) Close(); }));
+            };
             FormClosed += delegate
             {
                 repeat.Stop();
@@ -1211,7 +1218,9 @@ namespace DeadZone
                 Location = new Point(x, y);
             };
             Show();
+            if (IsDisposed) return;
             N.SetForegroundWindow(Handle);
+            if (IsDisposed) return;
             Activate();
             txt.Focus();
             txt.SelectAll();
@@ -1335,6 +1344,18 @@ namespace DeadZone
     {
         public const string ExitEventName = @"Local\DeadZoneExit";
 
+        static void LogError(Exception ex)
+        {
+            try
+            {
+                Directory.CreateDirectory(Settings.Dir);
+                File.AppendAllText(Path.Combine(Settings.Dir, "error.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + Application.ProductVersion + Environment.NewLine +
+                    (ex == null ? "(unknown error)" : ex.ToString()) + Environment.NewLine + Environment.NewLine);
+            }
+            catch { }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
@@ -1351,6 +1372,10 @@ namespace DeadZone
                 if (!created) { MessageBox.Show("Dead Zone is already running - look for it in the system tray."); return; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                // A tray app shouldn't stop on a stray error: log it and keep running.
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+                Application.ThreadException += (s, e) => LogError(e.Exception);
+                AppDomain.CurrentDomain.UnhandledException += (s, e) => LogError(e.ExceptionObject as Exception);
                 Application.Run(new TrayApp());
             }
         }
