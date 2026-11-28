@@ -1,0 +1,36 @@
+# Push a version tag (git tag v1.0.0 && git push origin v1.0.0) and this builds DeadZone.exe
+# and publishes it as a GitHub release with that version.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        run: ./build.ps1 -Version "${{ github.ref_name }}"
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path DeadZone.exe, README.md, LICENSE -DestinationPath "DeadZone-${{ github.ref_name }}.zip"
+          (Get-FileHash DeadZone.exe -Algorithm SHA256).Hash.ToLower() + "  DeadZone.exe" | Set-Content -Encoding ascii SHA256SUMS.txt
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $extra = @()
+          if ($tag -match '-') { $extra += '--prerelease' }
+          gh release create $tag DeadZone.exe "DeadZone-$tag.zip" SHA256SUMS.txt --title "Dead Zone $tag" --generate-notes @extra
